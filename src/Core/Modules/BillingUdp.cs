@@ -2450,18 +2450,23 @@ namespace SS.Core.Modules
             textBytes = textBytes[..index];
 
             int numChars = StringUtils.DefaultEncoding.GetCharCount(textBytes);
-            Span<char> messageBuffer = stackalloc char[3 + 1 + numChars]; // enough for channel + ':' + text
+            Span<char> messageBuffer = stackalloc char[4 + 1 + numChars]; // enough for channel (up to "s155") + ':' + text
 
             byte channel = packet.Channel;
+            int charsWritten = 0;
             if (_cfgEnableIsometryCompatibility && channel > 100)
             {
                 // Isometry distinguishes its own chat channels from a linked biller's chat channels by offsetting the linked channels by 100.
+                // Shown as "s1:" rather than "1:", so a linked biller's channel is not mistaken for the player's Isometry channel 1,
+                // and it reads as what the player types to answer on it (;s1;), which Isometry takes as that channel.
                 channel -= 100;
+                messageBuffer[charsWritten++] = 's';
             }
 
-            if (!channel.TryFormat(messageBuffer, out int charsWritten))
+            if (!channel.TryFormat(messageBuffer[charsWritten..], out int numberChars))
                 return;
 
+            charsWritten += numberChars;
             messageBuffer[charsWritten++] = ':';
             Span<char> textBuffer = messageBuffer[charsWritten..];
             int decodedCharCount = StringUtils.DefaultEncoding.GetChars(textBytes, textBuffer);
@@ -2745,14 +2750,16 @@ namespace SS.Core.Modules
                     set.Add(player);
 
                     byte channel = recipient.Channel;
-                    if (_cfgEnableIsometryCompatibility && channel > 100)
+                    bool linkedBillerChannel = _cfgEnableIsometryCompatibility && channel > 100;
+                    if (linkedBillerChannel)
                     {
                         // Isometry distinguishes its own chat channels from a linked biller's chat channels by offsetting the linked channels by 100.
+                        // Shown as "s1:" rather than "1:" — see ProcessUserChannelChat.
                         channel -= 100;
                     }
 
                     sb.Clear();
-                    sb.Append($"{channel}:{text}");
+                    sb.Append($"{(linkedBillerChannel ? "s" : "")}{channel}:{text}");
 
                     _chat.SendAnyMessage(set, ChatMessageType.Chat, ChatSound.None, null, sb);
                 }
