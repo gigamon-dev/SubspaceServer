@@ -69,6 +69,11 @@ namespace SS.Replay
         private const string ReplayCommandName = "replay";
 
         /// <summary>
+        /// How many replays <c>?replay list</c> shows when a count isn't given.
+        /// </summary>
+        private const int DefaultReplayListCount = 25;
+
+        /// <summary>
         /// How long unloading waits for the recordings it stopped to finish writing their replay files.
         /// </summary>
         private static readonly TimeSpan RecordingEndTimeout = TimeSpan.FromSeconds(10);
@@ -761,8 +766,13 @@ namespace SS.Replay
 
         [CommandHelp(
             Targets = CommandTarget.None,
-            Args = "status | record <file> | play <file> | pause | stop | settings",
-            Description = "Controls a replay recording or playback.")]
+            Args = "status | record <file> | play <file> | pause | stop | settings | list [-all] [<count> | <start> <count>]",
+            Description = """
+                Controls a replay recording or playback.
+                'list' shows the replays that can be played in the current arena (recorded in an arena with the same base name),
+                newest first. With -all, it shows every replay, grouped by the arena it was recorded in.
+                It shows 25 by default. <count> changes how many, and <start> is where to start from (1 is the first).
+                """)]
         private void Command_replay(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Debug.Assert(_mainloop.IsMainloop);
@@ -864,6 +874,19 @@ namespace SS.Replay
                 _chat.SendMessage(player, $"{ReplayCommandName}: RecordTeamChat = {ad.Settings.RecordTeamChat}");
                 _chat.SendMessage(player, $"{ReplayCommandName}: RecordArenaChat = {ad.Settings.RecordArenaChat}");
             }
+            else if (subCommand.Equals("list", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryParseListArguments(remaining, out bool all, out int start, out int count))
+                {
+                    _chat.SendMessage(player, $"{ReplayCommandName}: Usage: ?{ReplayCommandName} list [-all] [<count> | <start> <count>]");
+                    return;
+                }
+
+                // The replay files are read on a worker thread, so that it doesn't hold up the mainloop.
+                _mainloop.QueueThreadPoolWorkItem(
+                    static state => state.Module.ListReplays(state.Player, state.ArenaName, state.BaseName, state.Start, state.Count),
+                    (Module: this, Player: player, ArenaName: all ? null : arena.Name, BaseName: all ? null : arena.BaseName, Start: start, Count: count));
+            }
             else
             {
                 ReplayState state;
@@ -920,6 +943,231 @@ namespace SS.Replay
                         break;
                 }
             }
+        }
+
+        /// <summary>
+        /// Parses the arguments of <c>?replay list</c>: <c>[-all] [&lt;count&gt; | &lt;start&gt; &lt;count&gt;]</c>.
+        /// </summary>
+        /// <param name="arguments">The arguments, after "list".</param>
+        /// <param name="all">Whether to list the replays of every arena.</param>
+        /// <param name="start">Which replay to start from, where 1 is the first.</param>
+        /// <param name="count">How many replays to list.</param>
+        /// <returns><see langword="true"/> if the arguments are valid; otherwise <see langword="false"/>.</returns>
+        private static bool TryParseListArguments(ReadOnlySpan<char> arguments, out bool all, out int start, out int count)
+        {
+            all = false;
+            start = 1;
+            count = DefaultReplayListCount;
+
+            int numberCount = 0;
+            int first = 0;
+            int second = 0;
+
+            foreach (Range range in arguments.Split(' '))
+            {
+                ReadOnlySpan<char> token = arguments[range].Trim();
+                if (token.IsEmpty)
+                    continue;
+
+                if (token.Equals("-all", StringComparison.OrdinalIgnoreCase))
+                {
+                    all = true;
+                    continue;
+                }
+
+                if (numberCount == 2 || !int.TryParse(token, out int value) || value < 1)
+                    return false;
+
+                if (numberCount++ == 0)
+                    first = value;
+                else
+                    second = value;
+            }
+
+            if (numberCount == 1)
+            {
+                count = first;
+            }
+            else if (numberCount == 2)
+            {
+                start = first;
+                count = second;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Sends a player a list of the replays in the recordings folder. This is done on a worker thread, since it reads the files.
+        /// </summary>
+        /// <remarks>
+        /// The arena that a replay was recorded in is read from its file header, so it doesn't matter where in the recordings folder it was saved.
+        /// Only complete replays, of a version that can be played, are listed. A recording in progress is left out.
+        /// </remarks>
+        /// <param name="player">The player to send the list to.</param>
+        /// <param name="arenaName">The name of the arena to list the replays for, or <see langword="null"/> to list the replays of every arena.</param>
+        /// <param name="baseName">The base name of the arena to list the replays for, or <see langword="null"/> to list the replays of every arena.</param>
+        /// <param name="start">Which replay to start from, where 1 is the first.</param>
+        /// <param name="count">How many replays to list.</param>
+        private void ListReplays(Player player, string? arenaName, string? baseName, int start, int count)
+        {
+            List<ReplayListEntry> replays = [];
+
+            try
+            {
+                if (Directory.Exists("recordings"))
+                {
+                    EnumerationOptions options = new() { RecurseSubdirectories = true, IgnoreInaccessible = true };
+
+                    foreach (string path in Directory.EnumerateFiles("recordings", "*", options))
+                    {
+                        if (TryReadReplayListEntry(path, out ReplayListEntry entry)
+                            && (baseName is null || entry.BaseName.Equals(baseName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            replays.Add(entry);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logManager.LogP(LogLevel.Warn, nameof(ReplayModule), player, $"Error listing replays. {ex.Message}");
+                _chat.SendMessage(player, $"{ReplayCommandName}: Unable to list the replays.");
+                return;
+            }
+
+            if (replays.Count == 0)
+            {
+                if (arenaName is null)
+                    _chat.SendMessage(player, $"{ReplayCommandName}: There are no replays.");
+                else
+                    _chat.SendMessage(player, $"{ReplayCommandName}: There are no replays for arena '{arenaName}'.");
+
+                return;
+            }
+
+            if (start > replays.Count)
+            {
+                _chat.SendMessage(player, $"{ReplayCommandName}: There are only {replays.Count} replays.");
+                return;
+            }
+
+            // Newest first. With -all, grouped by arena.
+            replays.Sort(arenaName is null ? s_compareReplaysByArena : s_compareReplaysByNewest);
+
+            int end = start - 1 + Math.Min(count, replays.Count - (start - 1)); // Exclusive. Avoids overflowing for a large count.
+
+            if (arenaName is null)
+                _chat.SendMessage(player, $"{ReplayCommandName}: Replays {start}-{end} of {replays.Count}, by arena:");
+            else
+                _chat.SendMessage(player, $"{ReplayCommandName}: Replays {start}-{end} of {replays.Count} for arena '{arenaName}':");
+
+            string? currentArenaName = null;
+
+            for (int i = start - 1; i < end; i++)
+            {
+                ReplayListEntry entry = replays[i];
+
+                if (arenaName is null && !string.Equals(currentArenaName, entry.ArenaName, StringComparison.OrdinalIgnoreCase))
+                {
+                    currentArenaName = entry.ArenaName;
+                    _chat.SendMessage(player, $"{ReplayCommandName}: {currentArenaName}:");
+                }
+
+                // The end time is in ticks (hundredths of a second).
+                TimeSpan length = TimeSpan.FromMilliseconds(entry.EndTime * 10L);
+                int hours = (int)length.TotalHours;
+
+                if (string.IsNullOrEmpty(entry.Recorder))
+                {
+                    if (hours > 0)
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {hours}:{length:mm\\:ss}");
+                    else
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {length:m\\:ss}");
+                }
+                else
+                {
+                    if (hours > 0)
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {hours}:{length:mm\\:ss}  by {entry.Recorder}");
+                    else
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {length:m\\:ss}  by {entry.Recorder}");
+                }
+            }
+
+            if (end < replays.Count)
+            {
+                _chat.SendMessage(player, $"{ReplayCommandName}: {replays.Count - end} more. To see them: ?{ReplayCommandName} list{(arenaName is null ? " -all" : "")} {end + 1} {count}");
+            }
+        }
+
+        /// <summary>
+        /// Reads the header of a file in the recordings folder, for <see cref="ListReplays"/>.
+        /// </summary>
+        /// <param name="path">The path of the file.</param>
+        /// <param name="entry">The replay's details, if it is a complete replay that can be played.</param>
+        /// <returns><see langword="true"/> if the file is a complete replay that can be played; otherwise <see langword="false"/>.</returns>
+        private static bool TryReadReplayListEntry(string path, out ReplayListEntry entry)
+        {
+            FileHeader fileHeader = new();
+
+            try
+            {
+                // A recording in progress has the file open without sharing, so it fails to open here and is left out.
+                using FileStream fileStream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                Span<byte> fileHeaderBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref fileHeader, 1));
+                if (fileStream.ReadAtLeast(fileHeaderBytes, fileHeaderBytes.Length, throwOnEndOfStream: false) != fileHeaderBytes.Length)
+                {
+                    entry = default;
+                    return false;
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                entry = default;
+                return false;
+            }
+
+            // Same checks as for playing it.
+            if (!((ReadOnlySpan<byte>)fileHeader.Header).SequenceEqual("asssgame"u8)
+                || (fileHeader.Version != FileVersion.ASSS && fileHeader.Version != FileVersion.Afluxion))
+            {
+                entry = default;
+                return false;
+            }
+
+            string arenaName = ((ReadOnlySpan<byte>)fileHeader.ArenaName).ReadNullTerminatedString();
+            string baseName = Arena.TryParseArenaName(arenaName, out ReadOnlySpan<char> baseNameSpan, out _) ? baseNameSpan.ToString() : arenaName;
+
+            entry = new ReplayListEntry(
+                Path.GetRelativePath("recordings", path).Replace(Path.DirectorySeparatorChar, '/'), // '/' works for ?replay play on any OS
+                arenaName,
+                baseName,
+                fileHeader.Recorded,
+                fileHeader.EndTime,
+                ((ReadOnlySpan<byte>)fileHeader.Recorder).ReadNullTerminatedString());
+
+            return true;
+        }
+
+        private static readonly Comparison<ReplayListEntry> s_compareReplaysByNewest = CompareReplaysByNewest;
+        private static readonly Comparison<ReplayListEntry> s_compareReplaysByArena = CompareReplaysByArena;
+
+        private static int CompareReplaysByNewest(ReplayListEntry x, ReplayListEntry y)
+        {
+            int result = y.Recorded.CompareTo(x.Recorded);
+            if (result != 0)
+                return result;
+
+            return StringComparer.OrdinalIgnoreCase.Compare(x.Name, y.Name);
+        }
+
+        private static int CompareReplaysByArena(ReplayListEntry x, ReplayListEntry y)
+        {
+            int result = StringComparer.OrdinalIgnoreCase.Compare(x.ArenaName, y.ArenaName);
+            if (result != 0)
+                return result;
+
+            return CompareReplaysByNewest(x, y);
         }
 
         private bool StartRecording(Arena arena, string path, Player? recorder, string? comments)
@@ -2834,6 +3082,17 @@ namespace SS.Replay
             // TODO: maybe add the ability to notify those that can use the ?replay command?
             //Staff,
         }
+
+        /// <summary>
+        /// A replay in the recordings folder, for <c>?replay list</c>.
+        /// </summary>
+        /// <param name="Name">The path of the replay relative to the recordings folder, which is what <c>?replay play</c> takes.</param>
+        /// <param name="ArenaName">The name of the arena it was recorded in.</param>
+        /// <param name="BaseName">The base name of the arena it was recorded in.</param>
+        /// <param name="Recorded">When it was recorded.</param>
+        /// <param name="EndTime">How long it is, in ticks (hundredths of a second).</param>
+        /// <param name="Recorder">The name of the player who recorded it, if any.</param>
+        private readonly record struct ReplayListEntry(string Name, string ArenaName, string BaseName, DateTimeOffset Recorded, uint EndTime, string Recorder);
 
         private enum PlaybackCommand
         {
