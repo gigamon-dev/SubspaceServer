@@ -15,7 +15,8 @@ namespace SS.Packets.Billing
         public readonly byte Type;
         private readonly uint bitField;
 
-        public S2B_ServerCapabilities(bool multiCastChat, bool supportDemographics, bool supportsBanEnforcement, bool supportsSessionReattach)
+        public S2B_ServerCapabilities(bool multiCastChat, bool supportDemographics, bool supportsBanEnforcement, bool supportsSessionReattach,
+                                      bool supportsUserPacketChat = false)
         {
             Type = (byte)S2BPacketType.ServerCapabilities;
             bitField = 0;
@@ -23,6 +24,7 @@ namespace SS.Packets.Billing
             SupportDemographics = supportDemographics;
             SupportsBanEnforcement = supportsBanEnforcement;
             SupportsSessionReattach = supportsSessionReattach;
+            SupportsUserPacketChat = supportsUserPacketChat;
         }
 
         #region Helper Properties
@@ -37,6 +39,30 @@ namespace SS.Packets.Billing
         private const uint SupportDemographicsMask = 0b00000010;
         private const uint SupportsBanEnforcementMask = 0b00000100;
         private const uint SupportsSessionReattachMask = 0b00001000;
+        // 0b00010000, 0b00100000 and 0b01000000 are used by extensions in the QS billing server (UTF-8 text, ticket
+        // login and account identity).
+        private const uint SupportsUserPacketChatMask = 0b10000000;
+
+        /// <summary>
+        /// Whether the zone passes a chat packet (<c>S2C 0x07</c>, any chat type) that the billing server wraps in a
+        /// <see cref="B2SPacketType.UserPacket"/> on to the player as it is.
+        /// </summary>
+        /// <remarks>
+        /// This is an extension. Zones otherwise pass on only the ban text (<c>S2C 0x31</c>), so a billing server
+        /// that wants to send, say, a red warning needs to know which zones will deliver it, and send others plain
+        /// text instead. A billing server that does not know about it never sends a wrapped chat packet.
+        /// </remarks>
+        public bool SupportsUserPacketChat
+        {
+            readonly get => (BitField & SupportsUserPacketChatMask) != 0;
+            init
+            {
+                if (value)
+                    BitField |= SupportsUserPacketChatMask;
+                else
+                    BitField &= ~SupportsUserPacketChatMask;
+            }
+        }
 
         public bool MultiCastChat
         {

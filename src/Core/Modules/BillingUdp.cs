@@ -66,6 +66,7 @@ namespace SS.Core.Modules
         private int _cfgMaxConcurrentBannerUpload;
         private bool _cfgEnableIsometryCompatibility;
         private bool _cfgSessionReattach;
+        private bool _cfgRelayChatPackets;
         private bool _cfgKickUnauthenticatedOnReconnect;
 
         private int _pendingAuths;
@@ -183,6 +184,12 @@ namespace SS.Core.Modules
                 once the connection to the billing server is restored. They were let in because there was no connection
                 to check them with, and are not necessarily who their name says. Kicking them has them log in again properly.
                 """)]
+        [ConfigHelp<bool>("Billing", "RelayChatPackets", ConfigScope.Global, Default = true,
+            Description = """
+                Whether to pass a chat packet the billing server sends a player (wrapped in a user packet) on to that
+                player as it is, whatever its chat type, so the billing server can send, for example, a red warning.
+                The zone tells the billing server it does this; one that does not know about it never sends one.
+                """)]
         bool IModule.Load(IComponentBroker broker)
         {
             _arenaPlayerStats = broker.GetInterface<IArenaPlayerStats>();
@@ -199,6 +206,7 @@ namespace SS.Core.Modules
             _cfgEnableIsometryCompatibility = _configManager.GetBool(_configManager.Global, "Billing", "EnableIsometryCompatibility", BillingSettings.EnableIsometryCompatibility.Default);
             _cfgSessionReattach = _configManager.GetBool(_configManager.Global, "Billing", "SessionReattach", BillingSettings.SessionReattach.Default);
             _cfgKickUnauthenticatedOnReconnect = _configManager.GetBool(_configManager.Global, "Billing", "KickUnauthenticatedOnReconnect", BillingSettings.KickUnauthenticatedOnReconnect.Default);
+            _cfgRelayChatPackets = _configManager.GetBool(_configManager.Global, "Billing", "RelayChatPackets", BillingSettings.RelayChatPackets.Default);
 
             NewPlayerCallback.Register(broker, Callback_NewPlayer);
             PlayerActionCallback.Register(broker, Callback_PlayerAction);
@@ -539,7 +547,8 @@ namespace SS.Core.Modules
                 // Sent straight away rather than once logged in. A billing server that supports session
                 // reattach only keeps the sessions of players who log in after it has been told that the
                 // zone does too, and it is the reply to this that says whether it does.
-                S2B_ServerCapabilities capabilities = new(multiCastChat: true, supportDemographics: true, supportsBanEnforcement: true, supportsSessionReattach: _cfgSessionReattach);
+                S2B_ServerCapabilities capabilities = new(multiCastChat: true, supportDemographics: true, supportsBanEnforcement: true, supportsSessionReattach: _cfgSessionReattach,
+                                                          supportsUserPacketChat: _cfgRelayChatPackets);
                 _networkClient.SendPacket(_cc!, ref capabilities, NetSendFlags.Reliable);
 
                 _state = BillingState.WaitLogin;
@@ -2650,15 +2659,35 @@ namespace SS.Core.Modules
                 return;
             }
 
-            // Only allow S2CPacketType.LoginText for banned players to get the ban text.
+            // Only allow S2CPacketType.LoginText for banned players to get the ban text,
+            // and S2CPacketType.Chat when Billing:RelayChatPackets is on (any chat type, e.g. a red warning).
             if (dataBytes[0] == (byte)S2CPacketType.LoginText)
             {
                 _network.SendToOne(player, dataBytes, NetSendFlags.Reliable);
+            }
+            else if (dataBytes[0] == (byte)S2CPacketType.Chat && _cfgRelayChatPackets)
+            {
+                if (IsValidChatPacket(dataBytes))
+                    _network.SendToOne(player, dataBytes, NetSendFlags.Reliable);
+                else
+                    _logManager.LogP(LogLevel.Warn, nameof(BillingUdp), player, $"B2S UserPacket filtered (invalid chat packet, length {dataBytes.Length}).");
             }
             else
             {
                 _logManager.LogP(LogLevel.Warn, nameof(BillingUdp), player, $"B2S UserPacket filtered (type: 0x{dataBytes[0]:X2}).");
             }
+        }
+
+        /// <summary>
+        /// Whether a chat packet from the billing server is safe to pass to the client: within a chat packet's
+        /// length limits, with its message null-terminated.
+        /// </summary>
+        private static bool IsValidChatPacket(ReadOnlySpan<byte> packet)
+        {
+            if (packet.Length < ChatPacket.MinLength || packet.Length > ChatPacket.MaxLength)
+                return false;
+
+            return packet[ChatPacket.HeaderLength..].IndexOf((byte)0) != -1;
         }
 
         private void ProcessBillingIdentity(Span<byte> data)
