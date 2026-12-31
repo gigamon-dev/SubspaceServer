@@ -62,11 +62,21 @@ namespace SS.Replay
         playback of all aspects of the game including: flag games, crowns, 
         synchronization of doors & greens, etc.
         """)]
-    public sealed class ReplayModule : IModule, IReplayController, IFreqManagerEnforcerAdvisor
+    public sealed class ReplayModule : IAsyncModule, IReplayController, IFreqManagerEnforcerAdvisor
     {
         private const uint MapChecksumKey = 0x46692018;
         private const int MaxRecordBuffer = 4096;
         private const string ReplayCommandName = "replay";
+
+        /// <summary>
+        /// How many replays <c>?replay list</c> shows when a count isn't given.
+        /// </summary>
+        private const int DefaultReplayListCount = 25;
+
+        /// <summary>
+        /// How long unloading waits for the recordings it stopped to finish writing their replay files.
+        /// </summary>
+        private static readonly TimeSpan RecordingEndTimeout = TimeSpan.FromSeconds(10);
 
         private readonly IArenaManager _arenaManager;
         private readonly IBalls _balls;
@@ -94,7 +104,14 @@ namespace SS.Replay
 
         private static readonly ArrayPool<byte> _recordBufferPool = ArrayPool<byte>.Create();
 
+        /// <summary>
+        /// The recorder tasks that haven't been cleaned up yet, including ones whose arena was destroyed, so that unloading can wait for them.
+        /// </summary>
+        private readonly HashSet<Task> _recorderTasks = [];
+        private readonly Lock _recorderTasksLock = new();
+
         private readonly Action<(Player Player, uint C2SLatency)> _mainloopWorkItem_C2SLatencyEstimateChanged;
+        private readonly Action<(Arena Arena, Task Task, BlockingCollection<RecordBuffer> Queue)> _mainloopWorkItem_EndRecording;
 
         public ReplayModule(
             IArenaManager arenaManager,
@@ -138,11 +155,12 @@ namespace SS.Replay
             _securitySeedSync = securitySeedSync ?? throw new ArgumentNullException(nameof(securitySeedSync));
 
             _mainloopWorkItem_C2SLatencyEstimateChanged = MainloopWorkItem_C2SLatencyEstimateChanged;
+            _mainloopWorkItem_EndRecording = MainloopWorkItem_EndRecording;
         }
 
         #region Module members
 
-        bool IModule.Load(IComponentBroker broker)
+        Task<bool> IAsyncModule.LoadAsync(IComponentBroker broker, CancellationToken cancellationToken)
         {
             _adKey = _arenaManager.AllocateArenaData<ArenaData>();
 
@@ -156,26 +174,114 @@ namespace SS.Replay
             SecuritySeedChangedCallback.Register(broker, Callback_SecuritySeedChanged);
 
             _iReplayControllerToken = broker.RegisterInterface<IReplayController>(this);
-            return true;
+            return Task.FromResult(true);
         }
 
-        bool IModule.Unload(IComponentBroker broker)
+        async Task<bool> IAsyncModule.UnloadAsync(IComponentBroker broker, CancellationToken cancellationToken)
         {
             if (broker.UnregisterInterface(ref _iReplayControllerToken) != 0)
                 return false;
+
+            // Remove the commands first, so that nothing can start another recording.
+            _commandManager.RemoveCommand(ReplayCommandName, Command_replay);
+            _commandManager.RemoveCommand("gamerecord", Command_replay);
+            _commandManager.RemoveCommand("rec", Command_replay);
+
+            await EndRecordingsAsync();
 
             ArenaActionCallback.Unregister(broker, Callback_ArenaAction);
             SecuritySeedChangedCallback.Unregister(broker, Callback_SecuritySeedChanged);
 
             _network.RemovePacket(C2SPacketType.Position, Packet_Position);
 
-            _commandManager.RemoveCommand("replay", Command_replay);
-            _commandManager.RemoveCommand("gamerecord", Command_replay);
-            _commandManager.RemoveCommand("rec", Command_replay);
-
             _arenaManager.FreeArenaData(ref _adKey);
 
             return true;
+        }
+
+        /// <summary>
+        /// Stops the recordings in progress and waits for them to finish writing their replay files, so that the files are complete.
+        /// </summary>
+        private async Task EndRecordingsAsync()
+        {
+            lock (_recorderTasksLock)
+            {
+                if (_recorderTasks.Count == 0)
+                    return;
+            }
+
+            // Stop them on the mainloop thread, since it's the one that adds events to them.
+            if (_mainloop.IsMainloop)
+            {
+                StopAllRecordings();
+            }
+            else
+            {
+                TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                bool queued = _mainloop.QueueMainWorkItem(
+                    static state =>
+                    {
+                        try
+                        {
+                            state.Module.StopAllRecordings();
+                            state.Stopped.SetResult();
+                        }
+                        catch (Exception ex)
+                        {
+                            state.Stopped.SetException(ex);
+                        }
+                    },
+                    (Module: this, Stopped: stopped));
+
+                if (queued)
+                {
+                    await stopped.Task;
+                }
+                else
+                {
+                    // The mainloop isn't running anymore, so nothing is adding events to them.
+                    StopAllRecordings();
+                }
+            }
+
+            Task[] recorderTasks;
+
+            lock (_recorderTasksLock)
+            {
+                recorderTasks = [.. _recorderTasks];
+            }
+
+            try
+            {
+                await Task.WhenAll(recorderTasks).WaitAsync(RecordingEndTimeout);
+            }
+            catch (TimeoutException)
+            {
+                _logManager.LogM(LogLevel.Warn, nameof(ReplayModule), $"Recordings didn't finish writing their replay files within {RecordingEndTimeout.TotalSeconds} seconds.");
+            }
+            catch (Exception ex)
+            {
+                // A recorder task failed (e.g., an I/O error when closing the file). It's done, so don't let it stop the unload.
+                _logManager.LogM(LogLevel.Warn, nameof(ReplayModule), $"Error ending a recording. {ex}");
+            }
+        }
+
+        private void StopAllRecordings()
+        {
+            _arenaManager.Lock();
+
+            try
+            {
+                foreach (Arena arena in _arenaManager.Arenas)
+                {
+                    StopRecording(arena);
+                }
+            }
+            finally
+            {
+                _arenaManager.Unlock();
+            }
         }
 
         #endregion
@@ -456,7 +562,7 @@ namespace SS.Replay
                 foreach (Arena arena in _arenaManager.Arenas)
                 {
                     if (!arena.TryGetExtraData(_adKey, out ArenaData? ad))
-                        return;
+                        continue;
 
                     if (ad.State == ReplayState.Recording && ad.RecorderQueue is not null && !ad.RecorderQueue.IsAddingCompleted)
                     {
@@ -590,6 +696,10 @@ namespace SS.Replay
                 if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                     return;
 
+                // This may have been queued to the mainloop thread while recording, and the recording stopped since.
+                if (ad.State != ReplayState.Recording || ad.RecorderQueue is null || ad.RecorderQueue.IsAddingCompleted)
+                    return;
+
                 RecordC2SLatencyEstimate(ad, player, c2sLatency);
             }
         }
@@ -629,7 +739,7 @@ namespace SS.Replay
                     return;
             }
 
-            if (ad.RecorderQueue!.IsAddingCompleted) // only the mainloop thread changes this, so it can't happen between here the Add method call since this is the mainloop
+            if (ad.RecorderQueue is null || ad.RecorderQueue.IsAddingCompleted) // only the mainloop thread changes this, so it can't happen between here the Add method call since this is the mainloop
                 return;
 
             ref readonly C2S_PositionPacket c2sPosition = ref MemoryMarshal.AsRef<C2S_PositionPacket>(data);
@@ -656,8 +766,13 @@ namespace SS.Replay
 
         [CommandHelp(
             Targets = CommandTarget.None,
-            Args = "status | record <file> | play <file> | pause | stop | settings",
-            Description = "Controls a replay recording or playback.")]
+            Args = "status | record <file> | play <file> | pause | stop | settings | list [-all] [<count> | <start> <count>]",
+            Description = """
+                Controls a replay recording or playback.
+                'list' shows the replays that can be played in the current arena (recorded in an arena with the same base name),
+                newest first. With -all, it shows every replay, grouped by the arena it was recorded in.
+                It shows 25 by default. <count> changes how many, and <start> is where to start from (1 is the first).
+                """)]
         private void Command_replay(ReadOnlySpan<char> commandName, ReadOnlySpan<char> parameters, Player player, ITarget target)
         {
             Debug.Assert(_mainloop.IsMainloop);
@@ -759,6 +874,19 @@ namespace SS.Replay
                 _chat.SendMessage(player, $"{ReplayCommandName}: RecordTeamChat = {ad.Settings.RecordTeamChat}");
                 _chat.SendMessage(player, $"{ReplayCommandName}: RecordArenaChat = {ad.Settings.RecordArenaChat}");
             }
+            else if (subCommand.Equals("list", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryParseListArguments(remaining, out bool all, out int start, out int count))
+                {
+                    _chat.SendMessage(player, $"{ReplayCommandName}: Usage: ?{ReplayCommandName} list [-all] [<count> | <start> <count>]");
+                    return;
+                }
+
+                // The replay files are read on a worker thread, so that it doesn't hold up the mainloop.
+                _mainloop.QueueThreadPoolWorkItem(
+                    static state => state.Module.ListReplays(state.Player, state.ArenaName, state.BaseName, state.Start, state.Count),
+                    (Module: this, Player: player, ArenaName: all ? null : arena.Name, BaseName: all ? null : arena.BaseName, Start: start, Count: count));
+            }
             else
             {
                 ReplayState state;
@@ -817,6 +945,231 @@ namespace SS.Replay
             }
         }
 
+        /// <summary>
+        /// Parses the arguments of <c>?replay list</c>: <c>[-all] [&lt;count&gt; | &lt;start&gt; &lt;count&gt;]</c>.
+        /// </summary>
+        /// <param name="arguments">The arguments, after "list".</param>
+        /// <param name="all">Whether to list the replays of every arena.</param>
+        /// <param name="start">Which replay to start from, where 1 is the first.</param>
+        /// <param name="count">How many replays to list.</param>
+        /// <returns><see langword="true"/> if the arguments are valid; otherwise <see langword="false"/>.</returns>
+        private static bool TryParseListArguments(ReadOnlySpan<char> arguments, out bool all, out int start, out int count)
+        {
+            all = false;
+            start = 1;
+            count = DefaultReplayListCount;
+
+            int numberCount = 0;
+            int first = 0;
+            int second = 0;
+
+            foreach (Range range in arguments.Split(' '))
+            {
+                ReadOnlySpan<char> token = arguments[range].Trim();
+                if (token.IsEmpty)
+                    continue;
+
+                if (token.Equals("-all", StringComparison.OrdinalIgnoreCase))
+                {
+                    all = true;
+                    continue;
+                }
+
+                if (numberCount == 2 || !int.TryParse(token, out int value) || value < 1)
+                    return false;
+
+                if (numberCount++ == 0)
+                    first = value;
+                else
+                    second = value;
+            }
+
+            if (numberCount == 1)
+            {
+                count = first;
+            }
+            else if (numberCount == 2)
+            {
+                start = first;
+                count = second;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Sends a player a list of the replays in the recordings folder. This is done on a worker thread, since it reads the files.
+        /// </summary>
+        /// <remarks>
+        /// The arena that a replay was recorded in is read from its file header, so it doesn't matter where in the recordings folder it was saved.
+        /// Only complete replays, of a version that can be played, are listed. A recording in progress is left out.
+        /// </remarks>
+        /// <param name="player">The player to send the list to.</param>
+        /// <param name="arenaName">The name of the arena to list the replays for, or <see langword="null"/> to list the replays of every arena.</param>
+        /// <param name="baseName">The base name of the arena to list the replays for, or <see langword="null"/> to list the replays of every arena.</param>
+        /// <param name="start">Which replay to start from, where 1 is the first.</param>
+        /// <param name="count">How many replays to list.</param>
+        private void ListReplays(Player player, string? arenaName, string? baseName, int start, int count)
+        {
+            List<ReplayListEntry> replays = [];
+
+            try
+            {
+                if (Directory.Exists("recordings"))
+                {
+                    EnumerationOptions options = new() { RecurseSubdirectories = true, IgnoreInaccessible = true };
+
+                    foreach (string path in Directory.EnumerateFiles("recordings", "*", options))
+                    {
+                        if (TryReadReplayListEntry(path, out ReplayListEntry entry)
+                            && (baseName is null || entry.BaseName.Equals(baseName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            replays.Add(entry);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logManager.LogP(LogLevel.Warn, nameof(ReplayModule), player, $"Error listing replays. {ex.Message}");
+                _chat.SendMessage(player, $"{ReplayCommandName}: Unable to list the replays.");
+                return;
+            }
+
+            if (replays.Count == 0)
+            {
+                if (arenaName is null)
+                    _chat.SendMessage(player, $"{ReplayCommandName}: There are no replays.");
+                else
+                    _chat.SendMessage(player, $"{ReplayCommandName}: There are no replays for arena '{arenaName}'.");
+
+                return;
+            }
+
+            if (start > replays.Count)
+            {
+                _chat.SendMessage(player, $"{ReplayCommandName}: There are only {replays.Count} replays.");
+                return;
+            }
+
+            // Newest first. With -all, grouped by arena.
+            replays.Sort(arenaName is null ? s_compareReplaysByArena : s_compareReplaysByNewest);
+
+            int end = start - 1 + Math.Min(count, replays.Count - (start - 1)); // Exclusive. Avoids overflowing for a large count.
+
+            if (arenaName is null)
+                _chat.SendMessage(player, $"{ReplayCommandName}: Replays {start}-{end} of {replays.Count}, by arena:");
+            else
+                _chat.SendMessage(player, $"{ReplayCommandName}: Replays {start}-{end} of {replays.Count} for arena '{arenaName}':");
+
+            string? currentArenaName = null;
+
+            for (int i = start - 1; i < end; i++)
+            {
+                ReplayListEntry entry = replays[i];
+
+                if (arenaName is null && !string.Equals(currentArenaName, entry.ArenaName, StringComparison.OrdinalIgnoreCase))
+                {
+                    currentArenaName = entry.ArenaName;
+                    _chat.SendMessage(player, $"{ReplayCommandName}: {currentArenaName}:");
+                }
+
+                // The end time is in ticks (hundredths of a second).
+                TimeSpan length = TimeSpan.FromMilliseconds(entry.EndTime * 10L);
+                int hours = (int)length.TotalHours;
+
+                if (string.IsNullOrEmpty(entry.Recorder))
+                {
+                    if (hours > 0)
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {hours}:{length:mm\\:ss}");
+                    else
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {length:m\\:ss}");
+                }
+                else
+                {
+                    if (hours > 0)
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {hours}:{length:mm\\:ss}  by {entry.Recorder}");
+                    else
+                        _chat.SendMessage(player, $"{ReplayCommandName}:   {entry.Name}  {entry.Recorded:yyyy-MM-dd HH:mm} UTC  {length:m\\:ss}  by {entry.Recorder}");
+                }
+            }
+
+            if (end < replays.Count)
+            {
+                _chat.SendMessage(player, $"{ReplayCommandName}: {replays.Count - end} more. To see them: ?{ReplayCommandName} list{(arenaName is null ? " -all" : "")} {end + 1} {count}");
+            }
+        }
+
+        /// <summary>
+        /// Reads the header of a file in the recordings folder, for <see cref="ListReplays"/>.
+        /// </summary>
+        /// <param name="path">The path of the file.</param>
+        /// <param name="entry">The replay's details, if it is a complete replay that can be played.</param>
+        /// <returns><see langword="true"/> if the file is a complete replay that can be played; otherwise <see langword="false"/>.</returns>
+        private static bool TryReadReplayListEntry(string path, out ReplayListEntry entry)
+        {
+            FileHeader fileHeader = new();
+
+            try
+            {
+                // A recording in progress has the file open without sharing, so it fails to open here and is left out.
+                using FileStream fileStream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                Span<byte> fileHeaderBytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref fileHeader, 1));
+                if (fileStream.ReadAtLeast(fileHeaderBytes, fileHeaderBytes.Length, throwOnEndOfStream: false) != fileHeaderBytes.Length)
+                {
+                    entry = default;
+                    return false;
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                entry = default;
+                return false;
+            }
+
+            // Same checks as for playing it.
+            if (!((ReadOnlySpan<byte>)fileHeader.Header).SequenceEqual("asssgame"u8)
+                || (fileHeader.Version != FileVersion.ASSS && fileHeader.Version != FileVersion.Afluxion))
+            {
+                entry = default;
+                return false;
+            }
+
+            string arenaName = ((ReadOnlySpan<byte>)fileHeader.ArenaName).ReadNullTerminatedString();
+            string baseName = Arena.TryParseArenaName(arenaName, out ReadOnlySpan<char> baseNameSpan, out _) ? baseNameSpan.ToString() : arenaName;
+
+            entry = new ReplayListEntry(
+                Path.GetRelativePath("recordings", path).Replace(Path.DirectorySeparatorChar, '/'), // '/' works for ?replay play on any OS
+                arenaName,
+                baseName,
+                fileHeader.Recorded,
+                fileHeader.EndTime,
+                ((ReadOnlySpan<byte>)fileHeader.Recorder).ReadNullTerminatedString());
+
+            return true;
+        }
+
+        private static readonly Comparison<ReplayListEntry> s_compareReplaysByNewest = CompareReplaysByNewest;
+        private static readonly Comparison<ReplayListEntry> s_compareReplaysByArena = CompareReplaysByArena;
+
+        private static int CompareReplaysByNewest(ReplayListEntry x, ReplayListEntry y)
+        {
+            int result = y.Recorded.CompareTo(x.Recorded);
+            if (result != 0)
+                return result;
+
+            return StringComparer.OrdinalIgnoreCase.Compare(x.Name, y.Name);
+        }
+
+        private static int CompareReplaysByArena(ReplayListEntry x, ReplayListEntry y)
+        {
+            int result = StringComparer.OrdinalIgnoreCase.Compare(x.ArenaName, y.ArenaName);
+            if (result != 0)
+                return result;
+
+            return CompareReplaysByNewest(x, y);
+        }
+
         private bool StartRecording(Arena arena, string path, Player? recorder, string? comments)
         {
             if (!arena.TryGetExtraData(_adKey, out ArenaData? ad))
@@ -830,9 +1183,25 @@ namespace SS.Replay
                 if (ad.RecorderTask is not null && !ad.RecorderTask.IsCompleted)
                     return false;
 
+                // Get what the file header needs from the arena before changing any state, since getting the map checksum throws if the map isn't loaded.
+                short specFreq = arena.SpecFreq;
+                uint mapChecksum;
+
+                try
+                {
+                    mapChecksum = _mapData.GetChecksum(arena, MapChecksumKey);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    _logManager.LogA(LogLevel.Warn, nameof(ReplayModule), arena, $"Unable to start recording, could not get the map checksum. {ex.Message}");
+                    return false;
+                }
+
+                BlockingCollection<RecordBuffer> recorderQueue = [];
+
                 ad.State = ReplayState.Recording;
                 ad.StartedBy = recorder?.Name;
-                ad.RecorderQueue = [];
+                ad.RecorderQueue = recorderQueue;
 
                 ServerTick started = ServerTick.Now;
 
@@ -871,13 +1240,35 @@ namespace SS.Replay
                 TurretKickoffCallback.Register(arena, Callback_TurretKickoff);
                 C2SLatencyEstimateChangedCallback.Register(arena, Callback_C2SLatencyEstimateChanged);
 
-                ad.RecorderTask = Task.Factory.StartNew(
-                    () =>
-                    {
-                        DoRecording(arena, path, started, comments);
-                        _mainloop.QueueMainWorkItem(MainloopWorkItem_EndRecording, arena);
-                    },
+                // The recorder task is given everything it needs, rather than reading it from the arena's data.
+                // That way, it can finish writing the replay file after the arena is destroyed or the module is unloaded.
+                Settings settings = ad.Settings;
+                string? startedBy = ad.StartedBy;
+
+                Task recorderTask = new(
+                    () => DoRecording(arena, path, started, comments, recorderQueue, settings, startedBy, specFreq, mapChecksum),
                     TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach);
+
+                ad.RecorderTask = recorderTask;
+
+                lock (_recorderTasksLock)
+                {
+                    _recorderTasks.Add(recorderTask);
+                }
+
+                // Clean up once the task has completed.
+                recorderTask.ContinueWith(
+                    static (task, state) =>
+                    {
+                        var (module, arena, recorderQueue) = ((ReplayModule, Arena, BlockingCollection<RecordBuffer>))state!;
+                        module._mainloop.QueueMainWorkItem(module._mainloopWorkItem_EndRecording, (arena, task, recorderQueue));
+                    },
+                    (this, arena, recorderQueue),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+
+                recorderTask.Start(TaskScheduler.Default);
 
                 return true;
             }
@@ -1096,17 +1487,27 @@ namespace SS.Replay
             }
         }
 
-        private void DoRecording(Arena arena, string path, ServerTick started, string? comments)
+        /// <summary>
+        /// Writes a recording to a replay file. This is the body of the recorder task.
+        /// </summary>
+        /// <remarks>
+        /// It doesn't use the arena's data. Everything it needs is passed in when the recording is started.
+        /// That way, it can finish writing the replay file after the arena is destroyed or the module is unloaded.
+        /// </remarks>
+        private void DoRecording(
+            Arena arena,
+            string path,
+            ServerTick started,
+            string? comments,
+            BlockingCollection<RecordBuffer> recorderQueue,
+            Settings settings,
+            string? startedBy,
+            short specFreq,
+            uint mapChecksum)
         {
-            if (!arena.TryGetExtraData(_adKey, out ArenaData? ad))
-            {
-                LogAndNotify(arena, NotifyOption.None, "Missing ArenaData.");
-                return;
-            }
-
             if (string.IsNullOrWhiteSpace(path))
             {
-                LogAndNotify(arena, ad.Settings.NotifyPlaybackError, "Missing path of replay to record.");
+                LogAndNotify(arena, settings.NotifyRecordingError, startedBy, "Missing path of replay to record.");
                 path = Path.Combine("recordings", $"{DateTime.UtcNow:yyyyMMdd-HHmmss}-{arena.Name}");
             }
             else if (!path.StartsWith("recordings", StringComparison.OrdinalIgnoreCase)
@@ -1127,7 +1528,7 @@ namespace SS.Replay
             }
             catch (Exception ex)
             {
-                LogAndNotify(arena, ad.Settings.NotifyRecordingError, $"Unable to create directory for replay file '{path}'.", ex);
+                LogAndNotify(arena, settings.NotifyRecordingError, startedBy, $"Unable to create directory for replay file '{path}'.", ex);
                 return;
             }
 
@@ -1140,20 +1541,22 @@ namespace SS.Replay
             }
             catch (Exception ex)
             {
-                LogAndNotify(arena, ad.Settings.NotifyRecordingError, $"Unable to create replay file '{path}'.", ex);
+                LogAndNotify(arena, settings.NotifyRecordingError, startedBy, $"Unable to create replay file '{path}'.", ex);
                 return;
             }
 
-            Notify(arena, ad.Settings.NotifyRecording, $"Started recording '{path}'.");
+            Notify(arena, settings.NotifyRecording, $"Started recording '{path}'.", startedBy);
 
             try
             {
-                BlockingCollection<RecordBuffer> recorderQueue;
-
-                lock (ad.Lock)
+                if (arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 {
-                    recorderQueue = ad.RecorderQueue ?? throw new Exception("The recorder queue was null.");
-                    ad.FileName = path;
+                    lock (ad.Lock)
+                    {
+                        // Only if the arena still has this recording.
+                        if (ad.RecorderQueue == recorderQueue)
+                            ad.FileName = path;
+                    }
                 }
 
                 int commentsLength = comments is not null ? StringUtils.DefaultEncoding.GetByteCount(comments) + 1 : 0;
@@ -1167,10 +1570,10 @@ namespace SS.Replay
                     Events = 0, // This will be updated at the end.
                     EndTime = 0, // This will be updated at the end.
                     MaxPlayerId = 0, // This will be updated at the end.
-                    SpecFreq = (uint)arena.SpecFreq,
+                    SpecFreq = (uint)specFreq,
                     Recorded = DateTimeOffset.UtcNow,
-                    MapChecksum = _mapData.GetChecksum(arena, MapChecksumKey),
-                    Recorder = ad.StartedBy,
+                    MapChecksum = mapChecksum,
+                    Recorder = startedBy,
                     ArenaName = arena.Name
                 };
 
@@ -1302,13 +1705,13 @@ namespace SS.Replay
             }
             catch (Exception ex)
             {
-                LogAndNotify(arena, ad.Settings.NotifyRecordingError, $"Error recording to '{path}'.", ex);
+                LogAndNotify(arena, settings.NotifyRecordingError, startedBy, $"Error recording to '{path}'.", ex);
             }
             finally
             {
                 fileStream.Dispose();
 
-                Notify(arena, ad.Settings.NotifyRecording, $"Stopped recording '{path}'.");
+                Notify(arena, settings.NotifyRecording, $"Stopped recording '{path}'.", startedBy);
             }
         }
 
@@ -1318,41 +1721,50 @@ namespace SS.Replay
         /// <remarks>
         /// This is executed on the mainloop thread since the mainloop thread is the producer.
         /// It is important that it's done on the mainloop thread because the <see cref="Packet_Position"/> method is registered globally and occurs on the mainloop thread.
+        /// It's queued by a continuation of the recorder task, so the task has completed.
         /// </remarks>
-        /// <param name="arena"></param>
-        private void MainloopWorkItem_EndRecording(Arena arena)
+        /// <param name="state">The arena, and the recording's task and queue.</param>
+        private void MainloopWorkItem_EndRecording((Arena Arena, Task Task, BlockingCollection<RecordBuffer> Queue) state)
         {
             Debug.Assert(_mainloop.IsMainloop);
 
-            if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
-                return;
+            (Arena arena, Task recorderTask, BlockingCollection<RecordBuffer> recorderQueue) = state;
 
-            // Make sure callbacks are unregistered and the queue is marked as complete for adding.
-            // If the recording was told to stop, then this will have already been done and calling it again will do nothing.
-            // If the recording errored out, then this will bring it into the state we're expecting.
-            StopRecording(arena);
-
-            lock (ad.Lock)
+            // The arena may not have this recording anymore (e.g., the arena was destroyed, or the module was unloaded).
+            if (arena.TryGetExtraData(_adKey, out ArenaData? ad))
             {
-                Debug.Assert(ad.RecorderTask!.IsCompleted);
-
-                ad.State = ReplayState.None;
-                ad.FileName = null;
-                ad.StartedBy = null;
-
-                // If there are any remaining queued items, make sure to return their buffers to the pool.
-                while (!ad.RecorderQueue!.IsCompleted)
+                lock (ad.Lock)
                 {
-                    if (!ad.RecorderQueue.TryTake(out RecordBuffer recordBuffer))
-                        continue;
+                    if (ad.RecorderTask == recorderTask)
+                    {
+                        // Make sure callbacks are unregistered and the queue is marked as complete for adding.
+                        // If the recording was told to stop, then this will have already been done and calling it again will do nothing.
+                        // If the recording errored out, then this will bring it into the state we're expecting.
+                        StopRecording(arena);
 
-                    _recordBufferPool.Return(recordBuffer.Buffer, true);
+                        ad.State = ReplayState.None;
+                        ad.FileName = null;
+                        ad.StartedBy = null;
+                        ad.RecorderQueue = null;
+                        ad.RecorderTask = null;
+                    }
                 }
+            }
 
-                ad.RecorderQueue.Dispose();
-                ad.RecorderQueue = null;
+            // If there are any remaining queued items, make sure to return their buffers to the pool.
+            if (!recorderQueue.IsAddingCompleted)
+                recorderQueue.CompleteAdding();
 
-                ad.RecorderTask = null;
+            while (recorderQueue.TryTake(out RecordBuffer recordBuffer))
+            {
+                _recordBufferPool.Return(recordBuffer.Buffer, true);
+            }
+
+            recorderQueue.Dispose();
+
+            lock (_recorderTasksLock)
+            {
+                _recorderTasks.Remove(recorderTask);
             }
         }
 
@@ -2486,6 +2898,21 @@ namespace SS.Replay
 
         private void LogAndNotify(Arena arena, NotifyOption notifyOption, string message, Exception? ex = null)
         {
+            Log(arena, message, ex);
+            Notify(arena, notifyOption, message);
+        }
+
+        /// <summary>
+        /// Logs and notifies, given who started the recording or playback (rather than reading it from the arena's data).
+        /// </summary>
+        private void LogAndNotify(Arena arena, NotifyOption notifyOption, string? startedBy, string message, Exception? ex = null)
+        {
+            Log(arena, message, ex);
+            Notify(arena, notifyOption, message, startedBy);
+        }
+
+        private void Log(Arena arena, string message, Exception? ex)
+        {
             StringBuilder sb = _objectPoolManager.StringBuilderPool.Get();
 
             try
@@ -2504,8 +2931,6 @@ namespace SS.Replay
             {
                 _objectPoolManager.StringBuilderPool.Return(sb);
             }
-
-            Notify(arena, notifyOption, message);
         }
 
         private void Notify(Arena arena, NotifyOption notifyOption, string message)
@@ -2513,12 +2938,23 @@ namespace SS.Replay
             if (arena is null || !arena.TryGetExtraData(_adKey, out ArenaData? ad))
                 return;
 
+            Notify(arena, notifyOption, message, ad.StartedBy);
+        }
+
+        /// <summary>
+        /// Notifies, given who started the recording or playback (rather than reading it from the arena's data).
+        /// </summary>
+        private void Notify(Arena arena, NotifyOption notifyOption, string message, string? startedBy)
+        {
+            if (arena is null)
+                return;
+
             if (notifyOption == NotifyOption.Player)
             {
-                if (string.IsNullOrWhiteSpace(ad.StartedBy))
+                if (string.IsNullOrWhiteSpace(startedBy))
                     return;
 
-                Player? player = _playerData.FindPlayer(ad.StartedBy);
+                Player? player = _playerData.FindPlayer(startedBy);
                 if (player is null
                     || player.Arena != arena
                     || player.Status != PlayerState.Playing)
@@ -2646,6 +3082,17 @@ namespace SS.Replay
             // TODO: maybe add the ability to notify those that can use the ?replay command?
             //Staff,
         }
+
+        /// <summary>
+        /// A replay in the recordings folder, for <c>?replay list</c>.
+        /// </summary>
+        /// <param name="Name">The path of the replay relative to the recordings folder, which is what <c>?replay play</c> takes.</param>
+        /// <param name="ArenaName">The name of the arena it was recorded in.</param>
+        /// <param name="BaseName">The base name of the arena it was recorded in.</param>
+        /// <param name="Recorded">When it was recorded.</param>
+        /// <param name="EndTime">How long it is, in ticks (hundredths of a second).</param>
+        /// <param name="Recorder">The name of the player who recorded it, if any.</param>
+        private readonly record struct ReplayListEntry(string Name, string ArenaName, string BaseName, DateTimeOffset Recorded, uint EndTime, string Recorder);
 
         private enum PlaybackCommand
         {
