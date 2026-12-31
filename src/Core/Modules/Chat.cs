@@ -518,6 +518,57 @@ namespace SS.Core.Modules
             }
         }
 
+        bool IChat.SendRelayMessage(Player player, ReadOnlySpan<byte> data)
+        {
+            if (data.Length < ChatPacket.MinLength || data.Length > ChatPacket.MaxLength)
+            {
+                _logManager.LogM(LogLevel.Malicious, nameof(Chat), $"Bad relay chat packet (length={data.Length}).");
+                return false;
+            }
+
+            if (data[0] != (byte)S2CPacketType.Chat)
+            {
+                _logManager.LogM(LogLevel.Malicious, nameof(Chat), $"Bad relay chat packet (wrong type, expected: 0x{(byte)S2CPacketType.Chat:X2}, actual: 0x{data[0]}:X2).");
+                return false;
+            }
+
+            if (data[ChatPacket.HeaderLength..].IndexOf((byte)0) == -1)
+            {
+                _logManager.LogM(LogLevel.Malicious, nameof(Chat), "Bad relay chat packet (message not null-terminated).");
+                return false;
+            }
+
+            // Rather than blindly send the data, pick it apart and use the existing methods.
+            // This allows relayed messages to work, even for ChatNetwork clients.
+
+            ref readonly ChatPacket packet = ref MemoryMarshal.AsRef<ChatPacket>(data);
+
+            // Determine which bytes are part of the message.
+            ReadOnlySpan<byte> messageBytes = ChatPacket.GetMessageBytes(data);
+
+            // Decode the bytes.
+            Span<char> text = stackalloc char[StringUtils.DefaultEncoding.GetMaxCharCount(messageBytes.Length)];
+            int decodedCharCount = StringUtils.DefaultEncoding.GetChars(messageBytes, text);
+            text = text[..decodedCharCount];
+
+            // Remove control characters from the chat message.
+            StringUtils.ReplaceControlCharacters(text);
+
+            // Send the relayed message.
+            HashSet<Player> players = _objectPoolManager.PlayerSetPool.Get();
+            try
+            {
+                players.Add(player);
+                SendMessage(players, (ChatMessageType)packet.ChatType, (ChatSound)packet.Sound, null, text);
+            }
+            finally
+            {
+                _objectPoolManager.PlayerSetPool.Return(players);
+            }
+
+            return true;
+        }
+
         ChatMask IChat.GetArenaChatMask(Arena arena)
         {
             if (arena is null)

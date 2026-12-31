@@ -2667,27 +2667,15 @@ namespace SS.Core.Modules
             }
             else if (dataBytes[0] == (byte)S2CPacketType.Chat && _cfgRelayChatPackets)
             {
-                if (IsValidChatPacket(dataBytes))
-                    _network.SendToOne(player, dataBytes, NetSendFlags.Reliable);
-                else
+                if (!_chat.SendRelayMessage(player, dataBytes))
+                {
                     _logManager.LogP(LogLevel.Warn, nameof(BillingUdp), player, $"B2S UserPacket filtered (invalid chat packet, length {dataBytes.Length}).");
+                }
             }
             else
             {
                 _logManager.LogP(LogLevel.Warn, nameof(BillingUdp), player, $"B2S UserPacket filtered (type: 0x{dataBytes[0]:X2}).");
             }
-        }
-
-        /// <summary>
-        /// Whether a chat packet from the billing server is safe to pass to the client: within a chat packet's
-        /// length limits, with its message null-terminated.
-        /// </summary>
-        private static bool IsValidChatPacket(ReadOnlySpan<byte> packet)
-        {
-            if (packet.Length < ChatPacket.MinLength || packet.Length > ChatPacket.MaxLength)
-                return false;
-
-            return packet[ChatPacket.HeaderLength..].IndexOf((byte)0) != -1;
         }
 
         private void ProcessBillingIdentity(Span<byte> data)

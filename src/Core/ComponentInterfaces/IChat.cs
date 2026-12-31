@@ -1,4 +1,5 @@
-﻿using SS.Utilities;
+﻿using SS.Packets.Game;
+using SS.Utilities;
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -453,6 +454,8 @@ namespace SS.Core.ComponentInterfaces
 
         #endregion
 
+        #region Billing server
+
         /// <summary>
         /// Sends a remote private message to a set of players.
         /// </summary>
@@ -465,6 +468,21 @@ namespace SS.Core.ComponentInterfaces
         /// <param name="sender">The name of the sender.</param>
         /// <param name="message">The message to send.</param>
         void SendRemotePrivMessage(HashSet<Player> set, ChatSound sound, ReadOnlySpan<char> squad, ReadOnlySpan<char> sender, ReadOnlySpan<char> message);
+
+        /// <summary>
+        /// Sends a relayed <see cref="S2CPacketType.Chat"/> packet.
+        /// </summary>
+        /// <remarks>
+        /// This should only be used from billing server modules.
+        /// </remarks>
+        /// <param name="player">The player to send the chat message to.</param>
+        /// <param name="data">The S2C chat packet data.</param>
+        /// <returns>
+        /// <see langword="true"/> if the message was relayed; otherwise, <see langword="false"/>.
+        /// </returns>
+        bool SendRelayMessage(Player player, ReadOnlySpan<byte> data);
+
+        #endregion
 
         #region Chat Mask
 
